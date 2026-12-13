@@ -1,4 +1,6 @@
-; TAG200.ASM - fixes Runtime error 200 in TAG 2.6d to TAG 2.7d2.
+; TAG200.ASM - fixes Runtime error 200 in TAG 2.6d to TAG 2.7d2, in the
+; utilities those versions came with, and in programs built with Borland's
+; Turbo Pascal 7 CRT unit.
 ;
 ; TAG's CRT unit measures the CPU when TAG starts: it counts how many passes
 ; of a busy loop fit in one 55 ms timer tick, and divides that count by 55
@@ -38,7 +40,7 @@
 ;
 ; /tsr leaves TAG's calibration as it is and changes only the busy count.
 ; Before TAG's calibration runs, TAG200 runs its own copy of the busy loop
-; with the busy count 4, for three ticks, and takes the most rounds of
+; with the busy count 4, for six ticks, and takes the most rounds of
 ; 65,536 passes in one tick, R.  TAG200 then writes the busy count
 ; 4 * (R * 65,536 / 55) / 4,096 = 64 * R / 55, rounded up, into TAG's
 ; MOV BX,4, so that TAG makes about 4,096 passes per millisecond: 1/16 of
@@ -47,16 +49,42 @@
 ; is almost in proportion to the busy count.  TAG200 only raises the busy
 ; count: if the new busy count is 4 or less, TAG200 writes nothing.
 ;
-; A table lists, for each TAG build, where the calibration and the tail are
-; and the addresses that the calibration uses; see "The builds" below.
-; /patch and /unpatch use the calibration's offset in TAG.EXE.  /tsr uses
-; the calibration's distance below the code segment of Turbo Pascal's
-; System unit, which is the caller of the INT 21h that TAG200 hooks, and
-; finds the busy loop from the calibration's call.
+; The six ticks are also a wait.  dosemu2's JIT runs a program about 30%
+; slower for the first 3 to 5 ticks after the program starts, whatever code
+; the program runs.  If TAG's calibration ran in those ticks, Delay() would
+; use a value that is too low, and would end about 30% early.  After six
+; ticks of measuring, TAG's calibration runs at the speed that TAG keeps,
+; and the most passes of the six ticks is a count at that speed too.
+;
+; TAG's other programs that are built with the same CRT unit stop the same
+; way, and TAG200 fixes them the same way.  /tsr fixes every program that
+; has TAG's calibration and TAG's busy loop.  /patch fixes the programs in
+; its tables, which besides TAG.EXE are the utilities that TAG 2.6d to
+; 2.7d2 came with; in all of them the tail goes in the protected-mode
+; branch, which is there, with its flag 0 and only read, as in TAG.EXE.
+;
+; A program built with Borland's own Turbo Pascal 7 CRT unit stops the
+; same way; CONV26D.EXE, the conversion program to 2.6d, is one.  Borland's
+; calibration and delay loop are other code, and its delay loop has no inner
+; loop and no busy count.  /tsr fixes such a program too: it writes, over
+; Borland's delay loop in the program's memory, a far call to a loop in
+; TAG200's resident part that has an inner loop, with a busy count that
+; /tsr measures for it.  Borland's calibration and Delay() both call the
+; delay loop, so both then run the slower loop, and Delay() stays accurate.
+; /tsr measures that loop for six ticks too.  /patch fixes only CONV26D.EXE
+; of these programs, and in another way: see "CONV26D.EXE" below.
+;
+; For /patch and /unpatch, a table lists, for each file, the calibration's
+; offset in the file, where the tail is, and the addresses that the
+; calibration uses; see "The builds" below.  /tsr has no table: it searches
+; the starting program's memory for the calibration, from the code segment
+; of Turbo Pascal's System unit, which is the caller of the INT 21h that
+; TAG200 hooks, down to the program's start, and finds the busy loop from
+; the calibration's call.
 ;
 ; Errorlevels: 0 done; 1 the command line is wrong; 2 nothing to do (the
 ; file is already in that state, or the TSR is already installed); 3 the
-; file is not a TAG build in the table; 4 a DOS error.
+; file is not in /patch's tables; 4 a DOS error.
 ;
 ; The program uses only 8086 instructions and DOS 2 functions.
 ; Assemble with NASM:  nasm -f bin -o TAG200.COM TAG200.ASM
@@ -90,6 +118,21 @@ MAX_ROUNDS      equ     56320
 %error MAX_ROUNDS is not the first count of rounds whose busy count is over 65,535
 %endif
 
+; /tsr measures a loop for MEASURE_TICKS ticks in a row and takes the most
+; passes in one tick.  dosemu2's JIT runs a program slower for its first 3
+; to 5 ticks, so six ticks end after that, and the program's calibration
+; then runs at the speed that the program keeps.
+MEASURE_TICKS   equ     6
+
+; For a program built with Borland's CRT unit, /tsr measures P, the passes
+; of its own delay loop per tick at the busy count FAR_BUSY, and writes the
+; busy count FAR_BUSY * (P / 55) / TARGET_PPMS = P / FAR_DIV, rounded up,
+; for about TARGET_PPMS passes per millisecond.  A pass also has a part
+; that the busy count does not slow, so the program makes more passes than
+; that; the target is 1/16 of the most that Borland's division allows.
+FAR_BUSY        equ     16
+FAR_DIV         equ     55 * TARGET_PPMS / FAR_BUSY
+
 ; The TSR's installation check: INT 21h with AX = CHECK_AX returns AL = FFh
 ; if TAG200 is resident.  DOS does not use function D2h, and returns AL = 0.
 CHECK_AX        equ     0D200h
@@ -98,6 +141,11 @@ CHECK_AX        equ     0D200h
 ; starts, with INT 21h function 35h in a loop whose INT 21h returns to
 ; offset 005Ah of System's code segment.  The first vector it saves is 00h.
 SYS_SAVEINT_RET equ     005Ah
+
+; /tsr searches the program's memory in chunks of CHUNK_PARAS paragraphs,
+; each addressed from offset 0 of its own segment, so that a calibration
+; that starts in the chunk's last byte still ends inside the segment.
+CHUNK_PARAS     equ     400h
 
 ; The resident part runs at offset 5Ch of the PSP, over the two FCBs and
 ; the command line, which DOS does not use after the program starts.
@@ -119,9 +167,13 @@ start:  jmp     main
 res_start:
 
 ; The INT 21h handler.  It answers the installation check, and on System's
-; first call of function 35h it looks for TAG's calibration at each build's
-; distance below System's code segment.  Where the calibration's bytes and
-; the busy loop that it calls match TAG's, it sets the busy count.
+; first call of function 35h it searches for TAG's calibration and then for
+; Borland's, from System's code segment down to the program's start: a
+; program's code is below System's, and its data is above.  Where the
+; calibration's bytes and the loop that it calls match TAG's, it sets the
+; busy count; where they match Borland's, it writes the stub over the
+; delay loop.  It writes nowhere else, so bytes that match only in part
+; change nothing.
 int21:
         cmp     ax,CHECK_AX
         je      .check
@@ -150,64 +202,22 @@ int21:
         cld
         push    cs
         pop     ds
-        mov     si,sysdist
+        mov     ah,51h                  ; get the program's PSP in BX
+        pushf
+        call    far [old21]
+        add     bx,10h                  ; the program starts after its PSP
+        mov     [low],bx
 
-.build:
-        ; Point ES:BX at the calibration, with BX at least 1000h so that the
-        ; busy loop, up to 6BAh bytes lower, has the same segment.
-        mov     dx,[si]
-        mov     ax,dx
-        add     ax,0Fh
-        and     al,0F0h                 ; AX = the distance rounded up to a paragraph
-        mov     bx,ax
-        sub     bx,dx                   ; BX = what the rounding added
-        add     bx,1000h
-        mov     cl,4
-        shr     ax,cl
-        add     ax,100h                 ; the 1000h added to BX, in paragraphs
-        mov     dx,[bp+4]               ; System's code segment
-        sub     dx,ax
-        mov     es,dx
-
-        ; Compare the calibration with orig45, except the address of
-        ; Seg0040, the call's displacement and the address of the passes
-        ; per millisecond, which differ between builds.
-        push    si
-        lea     di,[bx+3]
-        mov     si,orig45+3
-        mov     cx,ORIG_CALL - 3
-        repe    cmpsb
-        jne     .next
-        mov     ax,[es:di]              ; the call's displacement
-        add     si,2
-        add     di,2
-        mov     cx,ORIG_DELAYCNT - (ORIG_CALL + 2)
-        repe    cmpsb
-        jne     .next
-        cmp     byte [es:bx+CAL_LEN-1],0CBh     ; retf
-        jne     .next
-
-        ; Compare the code that the call reaches with busyloop.
-        lea     di,[bx+ORIG_CALL+2]
-        add     di,ax
-        mov     si,busyloop
-        mov     cx,LOOP_LEN
-        repe    cmpsb
-        je      .found
-
-.next:
-        pop     si
-        add     si,2
-        cmp     si,sysdist_end
-        jb      .build
-        jmp     short .done
-
-.found:
-        pop     si
+        ; TAG's CRT unit: set the busy count in TAG's busy loop.
+        mov     al,[orig45]
+        mov     dx,istag
+        call    find
+        jne     .stock
         sub     di,LOOP_LEN - 1         ; ES:DI = TAG's busy count
         push    es
         push    di
         sti                             ; the timer tick has to advance
+        mov     bx,ticktag
         call    measure                 ; DX = the rounds of 65,536 passes per tick
         pop     di
         pop     es
@@ -223,6 +233,38 @@ int21:
         cmp     ax,4
         jbe     .done                   ; only raise TAG's busy count
 .write: stosw
+        jmp     short .done
+
+        ; Borland's CRT unit: write the stub, with the busy count for
+        ; farloop, over Borland's delay loop in the program.
+.stock: mov     al,[stockcal]
+        mov     dx,isstock
+        call    find
+        jne     .done
+        sub     di,STKLOOP_LEN          ; ES:DI = the program's delay loop
+        push    es
+        push    di
+        sti                             ; the timer tick has to advance
+        mov     bx,tickfar
+        call    measure                 ; DX:AX = the passes per tick
+        pop     di
+        pop     es
+        add     ax,FAR_DIV - 1          ; round up
+        adc     dx,0
+        mov     cx,FAR_DIV
+        cmp     dx,cx
+        mov     bx,0FFFFh               ; the largest busy count
+        jae     .set
+        div     cx                      ; AX = the passes per tick / FAR_DIV
+        mov     bx,ax
+        cmp     ax,1
+        jbe     .done                   ; Borland's own loop is slow enough
+.set:   mov     si,stub
+        mov     cx,STUB_LEN
+        push    di
+        rep     movsb
+        pop     di
+        mov     [es:di+stub.busy-stub],bx       ; only in the program's copy
 
 .done:
         pop     es
@@ -238,21 +280,174 @@ int21:
         pop     bp
         jmp     far [cs:old21]
 
-; Returns in DX:AX the most passes of busyloop in one timer tick, of three
-; ticks in a row.  It counts the passes as TAG's calibration does: DX
-; rounds of 65,536 passes, and what is left of the last round.
+; Searches the starting program's memory, from System's code segment at
+; [bp+4] down to the program's start, for the byte AL at which the routine
+; at DX returns ZF = 1.  The routine gets the byte's address in ES:BX.
+; Returns ZF = 1 and the ES:DI that the routine returned, or ZF = 0.
+find:
+        mov     [first],al
+        mov     [verify],dx
+        mov     ax,[bp+4]
+        mov     [top],ax
+
+        ; The next chunk down: ES = its segment, CX = its bytes, DI = its
+        ; last byte.
+.chunk:
+        mov     ax,[top]
+        sub     ax,[low]
+        jbe     .none                   ; searched down to the program's start
+        cmp     ax,CHUNK_PARAS
+        jbe     .size
+        mov     ax,CHUNK_PARAS
+.size:  sub     [top],ax
+        mov     es,[top]
+        mov     cl,4
+        shl     ax,cl
+        mov     cx,ax
+        mov     di,ax
+        dec     di
+
+        ; Scan the chunk downward for the byte.
+.scan:  jcxz    .chunk
+        std
+        mov     al,[first]
+        repne   scasb
+        cld                             ; CLD keeps the flags
+        jne     .chunk
+        push    cx                      ; the bytes of the chunk still to scan
+        push    di
+        push    es
+        lea     bx,[di+1]               ; ES:BX = the byte found
+        call    [verify]
+        je      .found
+        pop     es
+        pop     di
+        pop     cx
+        jmp     short .scan
+.found: add     sp,6                    ; drop the scan's ES, DI and CX
+        cmp     al,al                   ; ZF = 1
+        ret
+.none:  or      sp,sp                   ; ZF = 0
+        ret
+
+; ZF = 1 if ES:BX is TAG's calibration and its call reaches TAG's busy
+; loop; ES:DI is then the byte after the busy loop.
+istag:
+        ; Compare the calibration with orig45, except the address of
+        ; Seg0040, the call's displacement and the address of the passes
+        ; per millisecond, which differ between programs.
+        lea     di,[bx+3]
+        mov     si,orig45+3
+        mov     cx,ORIG_CALL - 3
+        repe    cmpsb
+        jne     .ret
+        mov     ax,[es:di]              ; the call's displacement
+        add     si,2
+        add     di,2
+        mov     cx,ORIG_DELAYCNT - (ORIG_CALL + 2)
+        repe    cmpsb
+        jne     .ret
+        cmp     byte [es:bx+CAL_LEN-1],0CBh     ; retf
+        jne     .ret
+        lea     di,[bx+ORIG_CALL+2]
+        call    target
+        jne     .ret
+        mov     si,busyloop
+        mov     cx,LOOP_LEN
+        repe    cmpsb
+.ret:   ret
+
+; ZF = 1 if ES:BX is Borland's calibration and its call reaches Borland's
+; delay loop; ES:DI is then the byte after the delay loop.
+isstock:
+        cmp     word [es:bx],068Eh      ; mov es,[...], then the address of Seg0040
+        jne     .ret
+        lea     di,[bx+4]
+        mov     si,stockcal.a
+        mov     cx,STK_A_LEN
+        repe    cmpsb
+        jne     .ret
+        mov     ax,[es:di]              ; the call's displacement
+        add     di,2
+        mov     cx,STK_B_LEN
+        repe    cmpsb
+        jne     .ret
+        sub     di,STK_B_LEN            ; the byte after the call
+        call    target
+        jne     .ret
+        mov     si,stockloop
+        mov     cx,STKLOOP_LEN
+        repe    cmpsb
+.ret:   ret
+
+; Points ES:DI at the code that a near call reaches: DI is the offset after
+; the call and AX is its displacement.  DI is below 4100h, so a call
+; forward stays in ES's 64 KB.  A call backward can reach below ES:0000:
+; then target() moves ES down, by 1000h paragraphs or, if ES is lower than
+; that, to segment 0.  Returns ZF = 0 if the call would reach below
+; address 0, which no call does.
+target:
+        or      ax,ax
+        jns     .fwd
+        add     di,ax
+        jc      .ok                     ; at or above ES:0000
+        mov     dx,es
+        cmp     dx,1000h
+        jae     .down
+        mov     cl,4
+        shl     dx,cl                   ; ES's address, which fits in 16 bits
+        add     di,dx
+        jnc     .bad
+        xor     dx,dx
+        jmp     short .seg
+.down:  sub     dx,1000h                ; 64 KB lower, with the same DI
+.seg:   mov     es,dx
+        jmp     short .ok
+.fwd:   add     di,ax
+.ok:    cmp     al,al                   ; ZF = 1
+        ret
+.bad:   or      sp,sp                   ; ZF = 0
+        ret
+
+; Returns in DX:AX the most passes of a loop in one timer tick, of
+; MEASURE_TICKS ticks in a row.  BX is the routine that runs the loop for one tick and
+; returns its passes in DX:AX: ticktag or tickfar.  The routine's address
+; and the most passes so far are on the stack, because the loops use BX.
 measure:
+        push    bp
+        push    bx                      ; [bp+4] = the routine
         xor     ax,ax
-        mov     [best],ax
-        mov     [best+2],ax
+        push    ax
+        push    ax
+        mov     bp,sp                   ; [bp] = the most passes so far
         mov     ax,40h
         mov     es,ax
         mov     di,6Ch                  ; ES:DI = the BIOS tick count
         mov     al,[es:di]
 .wait:  cmp     al,[es:di]              ; wait for the next tick
         je      .wait
-        mov     si,3
-.tick:  mov     al,[es:di]              ; the tick count now
+        mov     si,MEASURE_TICKS
+.tick:  call    [bp+4]                 ; DX:AX = the passes in this tick
+        cmp     dx,[bp+2]
+        jb      .next
+        ja      .keep
+        cmp     ax,[bp]
+        jbe     .next
+.keep:  mov     [bp],ax
+        mov     [bp+2],dx
+.next:  dec     si
+        jne     .tick
+        pop     ax
+        pop     dx
+        pop     bx
+        pop     bp
+        ret
+
+; Runs busyloop, at TAG's busy count 4, until the tick count at ES:DI
+; changes.  It counts the passes as TAG's calibration does: DX rounds of
+; 65,536 passes, and CX down from 65,535 in the last round.
+ticktag:
+        mov     al,[es:di]              ; the tick count now
         xor     dx,dx
         mov     cx,0FFFFh
 .round: call    busyloop
@@ -260,21 +455,90 @@ measure:
         inc     dx
         jmp     short .round            ; CX = 0, which LOOPE takes as 65,536
 .end:   not     cx                      ; CX = 65535 - CX
-        cmp     dx,[best+2]
-        jb      .next
-        ja      .keep
-        cmp     cx,[best]
-        jbe     .next
-.keep:  mov     [best],cx
-        mov     [best+2],dx
-.next:  dec     si
-        jne     .tick
-        mov     ax,[best]
-        mov     dx,[best+2]
+        xchg    ax,cx                   ; AX = the passes of the last round
         ret
 
+; Runs farloop, at the busy count FAR_BUSY, until the tick count at ES:DI
+; changes.  It counts the passes as Borland's calibration does: DX:AX down
+; from -1.
+tickfar:
+        mov     bl,[es:di]              ; the tick count now
+        mov     ax,0FFFFh
+        cwd                             ; DX:AX = -1
+        mov     cx,FAR_BUSY
+        push    cs
+        call    farloop                 ; a far routine
+        not     ax
+        not     dx                      ; DX:AX = the passes
+        ret
+
+; The delay loop that a program built with Borland's CRT unit runs once
+; /tsr has written stub into it: Borland's delay loop, with CX passes of an
+; inner loop in each pass.  It counts DX:AX down by one per pass, and
+; returns when DX:AX passes 0 or the tick count at ES:DI is no longer BL.
+farloop:
+        sub     ax,1
+        sbb     dx,0
+        jc      .ret
+        push    cx
+.busy:  loop    .busy
+        pop     cx
+        cmp     bl,[es:di]
+        je      farloop
+.ret:   retf
+
+; The 11 bytes that /tsr writes over Borland's 14-byte delay loop.  The
+; busy count is in the program's copy, so a program keeps its busy count
+; while another program that it started gets a new one.
+stub:
+        push    cx
+        db      0B9h                    ; mov cx, the busy count
+.busy:  dw      0                       ; the handler writes it for each program
+        db      9Ah                    ; call far farloop
+        dw      farloop
+.seg:   dw      0                       ; TAG200's segment, which dotsr writes
+        pop     cx
+        ret
+STUB_LEN        equ     $ - stub
+
+; Borland's calibration, without the address of Seg0040 and the call's
+; displacement, which differ between programs, and up to the opcode of the
+; instruction that stores the passes per millisecond.  It counts DX:AX down
+; from -28 for one tick, and divides the passes by 55.
+stockcal:
+        db      8Eh, 06h                ; mov es,[Seg0040]
+.a:     mov     di,006Ch                ; ES:DI = the BIOS tick count
+        mov     bl,[es:di]
+.wait:  cmp     bl,[es:di]              ; wait for the next tick
+        je      .wait
+        mov     bl,[es:di]
+        mov     ax,-28
+        cwd
+        db      0E8h                    ; call the delay loop
+.b:     not     ax
+        not     dx
+        mov     cx,55
+        div     cx                      ; overflows if DX >= 55
+        db      0A3h                    ; mov [DelayCnt],ax
+.end:
+STK_A_LEN       equ     stockcal.b - stockcal.a
+STK_B_LEN       equ     stockcal.end - stockcal.b
+
+; Borland's delay loop.
+stockloop:
+        db      2Dh, 01h, 00h           ; sub ax,1, in the encoding Borland's unit has
+        sbb     dx,0
+        jc      .ret
+        cmp     bl,[es:di]
+        je      stockloop
+.ret:   ret
+STKLOOP_LEN     equ     $ - stockloop
+%if STKLOOP_LEN != 14 || STUB_LEN > STKLOOP_LEN
+%error the stub does not fit in Borland's delay loop
+%endif
+
 ; A copy of TAG's busy loop, with TAG's busy count 4.  The handler compares
-; it with TAG's busy loop, and measure() runs it.
+; it with TAG's busy loop, and ticktag() runs it.
 busyloop:
         mov     bx,4
 .inner: dec     bx
@@ -285,7 +549,10 @@ busyloop:
 LOOP_LEN        equ     $ - busyloop
 
 old21:          dd      0               ; the INT 21h vector before TAG200
-best:           dd      0               ; the most passes per tick so far
+top:            dw      0               ; the segment the search has come down to
+low:            dw      0               ; the segment where the program starts
+verify:         dw      0               ; find()'s routine
+first:          db      0               ; find()'s byte
 
 ; TAG's calibration, assembled at CRT offset 0DAAh.  It counts in DX the
 ; rounds of 65,536 passes of the busy loop that fit in one timer tick, and
@@ -323,15 +590,6 @@ orig45:
 ORIG_SEG0040    equ     orig45.seg0040 + 1 - orig45
 ORIG_CALL       equ     orig45.round + 1 - orig45
 ORIG_DELAYCNT   equ     orig45.delaycnt + 1 - orig45
-
-; For each build, System's code segment minus the calibration, in bytes.
-sysdist:
-        dw      132Fh                   ; 2.6d
-        dw      133Bh                   ; 2.6e
-        dw      136Bh                   ; 2.6f
-        dw      1372h                   ; 2.7
-        dw      1356h                   ; 2.7b, 2.7c, 2.7d, 2.7d1, 2.7d2
-sysdist_end:
 
 res_end:
 
@@ -450,6 +708,68 @@ b26f:   build   0BD5h, 053Ah, 05BFh, branch8, 1261h, 0FB3Ch   ; 2.6f
 b27:    build   0D7Eh, 06E3h, 0768h, branch8, 1619h, 0F488h   ; 2.7
 b27b:   build   0DAAh, 06F1h, 1458h, zero8,   161Dh, 0E4F6h   ; 2.7b, 2.7c, 2.7d, 2.7d1, 2.7d2
 
+; TAG's utilities.  Each has its own data segment, so each has its own
+; entry even where the CRT offsets are the same.  None has 8 bytes of
+; padding, so in all of them the tail goes in the protected-mode branch.
+bstr6d: build   0B8Bh, 04F0h, 0575h, branch8, 4A1Fh, 0D286h   ; TAGSTR.EXE of 2.6d
+bmcf6d: build   0B8Bh, 04F0h, 0575h, branch8, 007Bh, 70E4h    ; MCONFIG.EXE of 2.6d
+bnlidx: build   0BD1h, 0536h, 05BBh, branch8, 008Fh, 8B3Eh    ; NLINDEX.EXE of 2.6d
+bstr6f: build   0B8Fh, 04F4h, 0579h, branch8, 4BCDh, 0D4C0h   ; TAGSTR.EXE of 2.6f
+bmcf6f: build   0B8Fh, 04F4h, 0579h, branch8, 007Bh, 70E4h    ; MCONFIG.EXE of 2.6f
+bcnv6f: build   0B8Fh, 04F4h, 0579h, branch8, 010Dh, 7434h    ; CONV26F.EXE
+bstr:   build   0B8Fh, 04F4h, 0579h, branch8, 4F93h, 0BDBEh   ; TAGSTR.EXE of 2.7
+bmcfg:  build   0EE1h, 0846h, 08CBh, branch8, 008Bh, 1CC6h    ; MCONFIG.EXE of 2.7
+bfrip:  build   0B8Fh, 04F4h, 0579h, branch8, 007Bh, 39E0h    ; FINDRIP.EXE of 2.7
+binst:  build   0EE1h, 0846h, 08CBh, branch8, 008Bh, 03E0h    ; INSTALL.EXE of 2.7
+bcnv27: build   0BD5h, 053Ah, 05BFh, branch8, 007Bh, 2096h    ; CONV27.EXE
+breb7b: build   0B8Fh, 04F4h, 0579h, branch8, 005Bh, 04C0h    ; REBUILD.EXE of the 2.7b update
+breb7c: build   0BBBh, 0502h, 05A5h, branch8, 005Fh, 04CEh    ; REBUILD.EXE of the 2.7c update
+
+; ---------------------------------------------------------------------------
+; CONV26D.EXE, the conversion program to 2.6d.  It is built with Borland's
+; CRT unit, not TAG's, so it has no entry in the builds: /patch replaces the
+; division of Borland's calibration with code that stores 65,535, the
+; largest value, as the passes per millisecond.  Only Delay() reads that
+; value, and CONV26D.EXE never calls Delay().
+
+C26D_CALOFS     equ     0E41h           ; the calibration's file offset
+C26D_DIV_LEN    equ     9
+
+; CONV26D.EXE's calibration and the 6 bytes after it.
+c26dcal:
+        mov     es,[00BAh]              ; Seg0040
+        mov     di,006Ch                ; ES:DI = the BIOS tick count
+        mov     bl,[es:di]
+.wait:  cmp     bl,[es:di]              ; wait for the next tick
+        je      .wait
+        mov     bl,[es:di]
+        mov     ax,-28
+        cwd
+        db      0E8h                    ; call the delay loop
+        dw      023Ch
+.div:   not     ax
+        not     dx
+        mov     cx,55
+        div     cx                      ; overflows if DX >= 55
+        mov     [03AAh],ax              ; the passes per millisecond
+        push    ds
+        push    cs
+        pop     ds
+        mov     dx,0138h
+C26D_LEN        equ     $ - c26dcal
+C26D_DIV        equ     c26dcal.div - c26dcal
+%if C26D_LEN > CAL_LEN || C26D_DIV + C26D_DIV_LEN + 9 != C26D_LEN
+%error CONV26D.EXE's calibration is not the length that dofile reads
+%endif
+
+; The division's bytes after /patch.
+c26dfix:
+        mov     ax,0FFFFh
+        times C26D_DIV_LEN - 3 nop
+%if $ - c26dfix != C26D_DIV_LEN
+%error the patched division is not 9 bytes
+%endif
+
 ; ---------------------------------------------------------------------------
 ; Reads the option and the file name from the command line.
 
@@ -547,9 +867,7 @@ dofile:
         mov     si,[fileptr]
         cmp     si,files_end
         jne     .read
-        mov     dx,msg_nottag
-        mov     al,3
-        jmp     filemsg
+        jmp     .c26d
 .read:
         add     word [fileptr],F_LEN
         mov     ax,[si+F_CALOFS]
@@ -604,7 +922,7 @@ dofile:
         mov     cx,CAL_LEN
         call    write
         mov     dx,msg_patched
-        jmp     short .finish
+        jmp     .finish
 
 .unpatch:
         cmp     bl,STATE_ORIG
@@ -621,6 +939,72 @@ dofile:
         mov     cx,TAIL_LEN
         call    write
         mov     dx,msg_unpatched
+        jmp     .finish
+
+        ; No entry of the file table matches: compare the file with
+        ; CONV26D.EXE's calibration, with the original or the patched
+        ; bytes at the division.
+.c26d:
+        mov     word [calofs],C26D_CALOFS
+        mov     word [calofs+2],0
+        mov     si,calofs
+        mov     dx,buf45
+        mov     cx,C26D_LEN
+        mov     ah,3Fh
+        call    fileio
+        jc      .doserror
+        jne     .nottag                 ; the file is too short
+        mov     si,buf45
+        mov     di,c26dcal
+        mov     cx,C26D_DIV
+        repe    cmpsb
+        jne     .nottag
+        mov     bl,STATE_ORIG
+        mov     cx,C26D_DIV_LEN
+        repe    cmpsb
+        je      .c26drest
+        mov     bl,STATE_PATCHED
+        mov     si,buf45 + C26D_DIV
+        mov     di,c26dfix
+        mov     cx,C26D_DIV_LEN
+        repe    cmpsb
+        jne     .nottag
+.c26drest:
+        mov     si,buf45 + C26D_DIV + C26D_DIV_LEN
+        mov     di,c26dcal + C26D_DIV + C26D_DIV_LEN
+        mov     cx,C26D_LEN - (C26D_DIV + C26D_DIV_LEN)
+        repe    cmpsb
+        jne     .nottag
+
+        mov     word [vername],namecnv6d
+        mov     word [errop],msg_writing
+        add     word [calofs],C26D_DIV  ; the division's file offset
+        mov     si,calofs
+        mov     cx,C26D_DIV_LEN
+        cmp     byte [mode],MODE_UNPATCH
+        je      .c26dunpatch
+        cmp     bl,STATE_PATCHED
+        mov     dx,msg_already_patched
+        je      .nothing
+        mov     dx,c26dfix
+        call    write
+        mov     dx,msg_patched
+        jmp     short .finish
+.c26dunpatch:
+        cmp     bl,STATE_ORIG
+        mov     dx,msg_already_orig
+        je      .nothing
+        mov     dx,c26dcal + C26D_DIV
+        call    write
+        mov     dx,msg_unpatched
+        jmp     short .finish
+
+.nottag:
+        mov     dx,msg_nottag
+        mov     al,3
+        jmp     filemsg
+.doserror:
+        jmp     doserror
 
 .finish:
         ; Set the date and time back, so that the file keeps TAG's release
@@ -774,6 +1158,7 @@ dotsr:
         int     21h
         mov     [R(old21)],bx
         mov     [R(old21)+2],es
+        mov     [R(stub.seg)],cs
 
         mov     dx,msg_installed
         call    print
@@ -884,9 +1269,14 @@ printdec:
 ; ---------------------------------------------------------------------------
 ; Data.
 
-; The file table: for each TAG.EXE, the calibration's file offset, its
-; entry in the builds table, and its version.  2.7b and 2.7c have the
-; calibration at the same offset, so one entry covers both.
+; The file table: for each file, the calibration's file offset, its entry
+; in the builds table, and the program's name and version.  2.7b and 2.7c
+; have the calibration at the same offset, so one entry covers both.  After
+; TAG.EXE come the utilities that TAG 2.6d to 2.7d2 came with, each named
+; with the version of the archive it is from: 2.6e's archive and the 2.7d,
+; 2.7d1 and 2.7d2 updates have none of their own.  CONV26D.EXE, the
+; conversion program to 2.6d, is not here: it is built with Borland's CRT
+; unit, and dofile compares it with c26dcal after this table.
 F_CALOFS        equ     0
 F_BUILD         equ     4
 F_NAME          equ     6
@@ -909,40 +1299,84 @@ files:
         dw      b27b, name27d1
         dd      1F45Ah
         dw      b27b, name27d2
+        dd      1D1Bh
+        dw      bstr6d, namestr6d
+        dd      24DBh
+        dw      bmcf6d, namemcf6d
+        dd      6E51h
+        dw      bnlidx, namenlidx
+        dd      20FFh
+        dw      bstr6f, namestr6f
+        dd      26CFh
+        dw      bmcf6f, namemcf6f
+        dd      2ABFh
+        dw      bcnv6f, namecnv6f
+        dd      216Fh
+        dw      bstr, namestr
+        dd      0AFB1h
+        dw      bmcfg, namemcfg
+        dd      2BBFh
+        dw      bfrip, namefrip
+        dd      0BBA1h
+        dw      binst, nameinst
+        dd      4385h
+        dw      bcnv27, namecnv27
+        dd      2A0Fh
+        dw      breb7b, namereb7b
+        dd      2C0Bh
+        dw      breb7c, namereb7c
 files_end:
 
-name26d:        db      '2.6d$'
-name26e:        db      '2.6e$'
-name26f:        db      '2.6f$'
-name27:         db      '2.7$'
-name27bc:       db      '2.7b or 2.7c$'
-name27d:        db      '2.7d$'
-name27d1:       db      '2.7d1$'
-name27d2:       db      '2.7d2$'
+name26d:        db      'TAG 2.6d$'
+name26e:        db      'TAG 2.6e$'
+name26f:        db      'TAG 2.6f$'
+name27:         db      'TAG 2.7$'
+name27bc:       db      'TAG 2.7b or 2.7c$'
+name27d:        db      'TAG 2.7d$'
+name27d1:       db      'TAG 2.7d1$'
+name27d2:       db      'TAG 2.7d2$'
+namestr6d:      db      'TAGSTR 2.6d$'
+namemcf6d:      db      'MCONFIG 2.6d$'
+namenlidx:      db      'NLINDEX 2.6d$'
+namestr6f:      db      'TAGSTR 2.6f$'
+namemcf6f:      db      'MCONFIG 2.6f$'
+namecnv6d:      db      'CONV26D$'
+namecnv6f:      db      'CONV26F$'
+namestr:        db      'TAGSTR 2.7$'
+namemcfg:       db      'MCONFIG 2.7$'
+namefrip:       db      'FINDRIP 2.7$'
+nameinst:       db      'INSTALL 2.7$'
+namecnv27:      db      'CONV27$'
+namereb7b:      db      'REBUILD 2.7b$'
+namereb7c:      db      'REBUILD 2.7c$'
 
 opt_patch:      db      'PATCH', 0
 opt_unpatch:    db      'UNPATCH', 0
 opt_tsr:        db      'TSR', 0
 
 msg_usage:
-        db      'TAG200 fixes Runtime error 200 in TAG 2.6d to 2.7d2 on fast CPUs.', 13, 10
+        db      'TAG200 fixes Runtime error 200 in TAG 2.6d to 2.7d2 and its utilities on fast CPUs.', 13, 10
         db      13, 10
-        db      '  TAG200 /tsr               stays resident and fixes TAG in memory each time it starts', 13, 10
+        db      '  TAG200 /tsr               stays resident and fixes each program in memory when it starts', 13, 10
         db      '  TAG200 /patch TAG.EXE     writes the fix into TAG.EXE', 13, 10
-        db      '  TAG200 /unpatch TAG.EXE   writes the original bytes back into TAG.EXE', 13, 10, '$'
-msg_tag:                db      ' (TAG $'
+        db      '  TAG200 /unpatch TAG.EXE   writes the original bytes back into TAG.EXE', 13, 10
+        db      13, 10
+        db      '/patch and /unpatch also take the utilities that TAG 2.6d to 2.7d2 came with,', 13, 10
+        db      'such as TAGSTR.EXE, MCONFIG.EXE, INSTALL.EXE and REBUILD.EXE.', 13, 10
+        db      '/tsr also fixes other programs built with Turbo Pascal 7', "'", 's CRT unit.', 13, 10, '$'
+msg_tag:                db      ' ($'
 msg_close:              db      ')$'
 msg_patched:            db      ': patched.', 13, 10, '$'
 msg_unpatched:          db      ': original bytes restored.', 13, 10, '$'
 msg_already_patched:    db      ': already patched; nothing to do.', 13, 10, '$'
 msg_already_orig:       db      ': already has the original bytes; nothing to do.', 13, 10, '$'
-msg_nottag:             db      ' is not a TAG.EXE that TAG200 knows (2.6d to 2.7d2): its bytes at the calibration and the tail do not match.', 13, 10, '$'
+msg_nottag:             db      ' is not a file that TAG200 knows (TAG.EXE 2.6d to 2.7d2 and the utilities those versions came with): its bytes at the calibration and the tail do not match.', 13, 10, '$'
 msg_doserror:           db      ': DOS error $'
 msg_while:              db      ' while $'
 msg_opening:            db      'opening the file.', 13, 10, '$'
 msg_reading:            db      'reading the file.', 13, 10, '$'
 msg_writing:            db      'writing the file.', 13, 10, '$'
-msg_installed:          db      'TAG200 installed: it patches TAG 2.6d to 2.7d2 in memory each time they start.', 13, 10, '$'
+msg_installed:          db      'TAG200 installed: it fixes TAG 2.6d to 2.7d2 and its utilities in memory each time they start.', 13, 10, '$'
 msg_resident:           db      'TAG200 is already installed.', 13, 10, '$'
 
 ; Variables.  They follow the file's last byte, where DOS gives a .COM
